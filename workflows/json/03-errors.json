@@ -1,0 +1,62 @@
+{
+  "name": "MAX Bridge: ошибки",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "n30",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, text: '❗️ Ошибка в MAX-мосте\\nСценарий: ' + (($json.workflow && $json.workflow.name) || '—') + '\\nУзел: ' + (($json.execution && $json.execution.lastNodeExecuted) || '—') + '\\nОшибка: ' + String((($json.execution && $json.execution.error && $json.execution.error.message) || 'неизвестно')).slice(0, 500) }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "n31",
+      "name": "TG: error alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "TG: error alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "id": "max-errors",
+  "versionId": "1"
+}

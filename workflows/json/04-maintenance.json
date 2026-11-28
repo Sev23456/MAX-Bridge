@@ -1,0 +1,69 @@
+{
+  "name": "MAX Bridge: maintenance",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "n32",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH del_exec AS (\n  DELETE FROM execution_entity e\n  WHERE e.status = 'success'\n    AND e.\"stoppedAt\" < now() - interval '10 minutes'\n    AND NOT EXISTS (SELECT 1 FROM test_case_execution t WHERE t.\"executionId\" = e.id)\n    AND NOT EXISTS (SELECT 1 FROM chat_hub_messages c WHERE c.\"executionId\" = e.id)\n  RETURNING e.id\n),\ndel_msgs AS (\n  DELETE FROM bridge.seen_messages\n  WHERE received_at < now() - interval '30 days'\n  RETURNING 1\n),\ndel_alerts AS (\n  DELETE FROM bridge.alerts\n  WHERE last_sent_at < now() - interval '90 days'\n  RETURNING 1\n)\nSELECT (SELECT count(*) FROM del_exec) AS executions_deleted,\n       (SELECT count(*) FROM del_msgs) AS messages_deleted,\n       (SELECT count(*) FROM del_alerts) AS alerts_deleted;",
+        "options": {}
+      },
+      "id": "n33",
+      "name": "Cleanup",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "maxbridge-pg",
+          "name": "MAX Bridge Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Cleanup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "max-errors"
+  },
+  "id": "max-maintenance",
+  "versionId": "1"
+}

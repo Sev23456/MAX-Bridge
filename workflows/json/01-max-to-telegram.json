@@ -1,0 +1,808 @@
+{
+  "name": "MAX → Telegram (Wappi)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wappi-max",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "n1",
+      "name": "Wappi Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "wappi-max"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Нормализация одного вызова вебхука Wappi (MAX) в один item n8n.\n// Возвращает [] — событие игнорируется (дубль вебхука, фильтр, чужой токен).\n// Возвращает 1 item — сообщение или событие потери сессии.\n\nconst cfg = (name, def) => {\n  const v = (typeof $env !== 'undefined' && $env) ? $env[name] : undefined;\n  return (v === undefined || v === null || v === '') ? def : String(v);\n};\n\nconst tz = cfg('TZ', 'Europe/Moscow');\nconst secret = cfg('WEBHOOK_SECRET', '');\nconst limitMb = Math.max(1, Math.min(50, Number(cfg('MAX_ATTACHMENT_MB', '20')) || 20));\nconst limitBytes = limitMb * 1024 * 1024;\n\nconst toList = (v) => String(v || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);\nconst white = toList(cfg('MAX_CHAT_WHITELIST', ''));\nconst black = toList(cfg('MAX_CHAT_BLACKLIST', ''));\n\nconst clip = (v, n) => {\n  const s = (v === undefined || v === null) ? '' : String(v).replace(/\\u0000/g, '');\n  return s.length > n ? s.slice(0, n) : s;\n};\n\nconst sqlStr = (v, n) => clip(v, n).replace(/'/g, \"''\");\n\nconst safeKey = (v, n) => String(v === undefined || v === null ? '' : v)\n  .replace(/[^0-9A-Za-z_.:-]/g, '')\n  .slice(0, n);\n\nconst esc = (v) => String(v === undefined || v === null ? '' : v)\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;');\n\nconst hash = (s) => {\n  let h = 5381;\n  for (let i = 0; i < s.length; i += 1) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;\n  return h.toString(36);\n};\n\nconst fmtTime = (m) => {\n  let d = m.time ? new Date(Number(m.time)) : (m.timestamp ? new Date(m.timestamp) : new Date());\n  if (isNaN(d.getTime())) d = new Date();\n  try {\n    return new Intl.DateTimeFormat('ru-RU', {\n      timeZone: tz,\n      day: '2-digit', month: '2-digit', year: 'numeric',\n      hour: '2-digit', minute: '2-digit', second: '2-digit',\n    }).format(d);\n  } catch (e) {\n    return d.toISOString();\n  }\n};\n\nconst isUrl = (v) => /^https?:\\/\\//i.test(String(v || ''));\n\nconst MEDIA_TYPES = {\n  image: 'image', sticker: 'image',\n  ptt: 'voice', voice: 'voice', audio: 'voice',\n  video: 'file', document: 'file', file: 'file', gif: 'file',\n};\n\nconst result = [];\n\nfor (const item of $input.all()) {\n  const root = (item && item.json) ? item.json : {};\n\n  const query = root.query || {};\n  if (secret && String(query.token || '') !== secret) continue;\n\n  const payload = (root.body !== undefined && root.body !== null) ? root.body : root;\n  const raw = (payload && payload.messages !== undefined) ? payload.messages : payload;\n  const batch = Array.isArray(raw) ? raw : [raw];\n  const m = batch.find((x) => x && typeof x === 'object' && !Array.isArray(x));\n  if (!m) continue;\n\n  const whType = String(m.wh_type || 'incoming_message');\n  const profileId = safeKey(m.profile_id || cfg('WAPPI_PROFILE_ID', ''), 64) || 'default';\n\n  // ---- Потеря сессии / статус приложения ----\n  if (whType === 'authorization_status' || whType === 'application_status') {\n    const status = String(m.status || 'unknown');\n    if (status === 'online') continue;\n    result.push({\n      json: {\n        kind: 'status',\n        profile_id: profileId,\n        status,\n        tg_text: [\n          '⚠️ <b>MAX: потеря сессии</b>',\n          'Профиль: <code>' + esc(profileId) + '</code>',\n          'Телефон: <code>' + esc(clip(m.phone, 32) || '—') + '</code>',\n          'Статус: <b>' + esc(status) + '</b>',\n          'Причина: ' + esc(clip(m.reason, 300) || '—'),\n          'Время: ' + esc(fmtTime(m)),\n        ].join('\\n'),\n      },\n    });\n    break;\n  }\n\n  if (whType !== 'incoming_message') continue;\n  if (m.is_me === true || m.is_deleted === true) continue;\n\n  // ---- Идентификаторы ----\n  const chatId = safeKey(m.chatId || m.chat_id || m.to || m.from, 64);\n  let chatName = clip(\n    m.chat_title || m.chat_name || m.contact_name ||\n    [m.senderName, m.senderLastName].filter(Boolean).join(' ') ||\n    m.contact_phone || m.phone || m.from,\n    200,\n  );\n  if (!chatName) chatName = chatId ? ('Чат ' + chatId) : 'Неизвестный чат';\n\n  const sender = clip(\n    [m.senderName, m.senderLastName].filter(Boolean).join(' ') ||\n    m.contact_name || m.contact_phone || m.phone || m.from || 'Неизвестный',\n    200,\n  );\n\n  // ---- Белый / чёрный списки ----\n  const keys = [String(chatId).toLowerCase(), String(chatName).toLowerCase()];\n  if (black.length && keys.some((k) => black.indexOf(k) !== -1)) continue;\n  if (white.length && !keys.some((k) => white.indexOf(k) !== -1)) continue;\n\n  const body = clip(m.body, 4000);\n  const caption = clip(m.caption, 700);\n  const mediaUrl = isUrl(m.file_link) ? String(m.file_link) : (isUrl(body) ? body : '');\n  const fileName = clip(m.file_name, 200);\n  const mime = clip(m.mimetype, 120);\n  const type = String(m.type || 'text').toLowerCase();\n  const hasMedia = !!mediaUrl && !!MEDIA_TYPES[type];\n\n  const kind = hasMedia ? MEDIA_TYPES[type] : 'text';\n  const icon = kind === 'image' ? '🖼' : (kind === 'voice' ? '🎤' : (kind === 'file' ? '📎' : '💬'));\n  const timeStr = fmtTime(m);\n\n  const header = '🗨 <b>' + esc(chatName) + '</b>\\n' +\n    '👤 ' + esc(sender) + (m.is_bot ? ' 🤖' : '') + '\\n' +\n    '🕒 ' + esc(timeStr);\n\n  let tgText = '';\n  let tgCaption = '';\n  if (kind === 'text') {\n    tgText = header + '\\n💬 ' + esc(body || '—');\n    if (tgText.length > 4000) tgText = tgText.slice(0, 3980) + '\\n… (обрезано)';\n  } else {\n    const label = fileName || (type + (mime ? ' · ' + mime : ''));\n    tgCaption = header +\n      (caption ? '\\n' + icon + ' ' + esc(caption) : '') +\n      '\\n📎 ' + esc(label) +\n      (kind === 'voice' && Number(m.length_seconds) ? ' · ' + Number(m.length_seconds) + ' c' : '');\n    if (tgCaption.length > 1000) tgCaption = tgCaption.slice(0, 980) + '\\n… (обрезано)';\n  }\n\n  const rawId = m.id || m.message_id || m.stanza_id || '';\n  const msgId = profileId + ':' + (rawId ? safeKey(rawId, 80) : ('h' + hash(JSON.stringify(m))));\n\n  const payloadForDb = {\n    msg_id: msgId,\n    profile_id: profileId,\n    chat_id: chatId,\n    chat_name: chatName,\n    sender,\n    kind,\n    type,\n    media_url: clip(mediaUrl, 2000),\n    file_name: fileName,\n    mime,\n    tg_text: tgText,\n    tg_caption: tgCaption,\n    limit_bytes: limitBytes,\n  };\n\n  result.push({\n    json: {\n      msg_id: msgId,\n      profile_id: profileId,\n      chat_id: chatId,\n      kind,\n      msg_id_sql: sqlStr(msgId, 160),\n      profile_sql: sqlStr(profileId, 64),\n      chat_sql: sqlStr(chatId, 64),\n      chat_name_sql: sqlStr(chatName, 200),\n      sender_sql: sqlStr(sender, 200),\n      media_sql: sqlStr(mediaUrl, 2000),\n      b64: Buffer.from(JSON.stringify(payloadForDb), 'utf8').toString('base64'),\n    },\n  });\n  break;\n}\n\nreturn result;\n"
+      },
+      "id": "n2",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.kind }}",
+              "rightValue": "status",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n3",
+      "name": "Status event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, text: ($json.tg_text), parse_mode: \"HTML\", disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "n4",
+      "name": "TG: session alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        -120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH ins AS (\n  INSERT INTO bridge.seen_messages\n    (message_id, profile_id, chat_id, chat_name, sender, msg_type, media_url, payload_b64)\n  VALUES (\n    '{{ $json.msg_id_sql }}', '{{ $json.profile_sql }}', '{{ $json.chat_sql }}',\n    '{{ $json.chat_name_sql }}', '{{ $json.sender_sql }}', '{{ $json.kind }}',\n    '{{ $json.media_sql }}', '{{ $json.b64 }}'\n  )\n  ON CONFLICT (message_id) DO NOTHING\n  RETURNING payload_b64\n)\nSELECT count(*)::int AS inserted, coalesce(max(payload_b64), '') AS payload_b64\nFROM ins;",
+        "options": {}
+      },
+      "id": "n5",
+      "name": "Claim (dedupe)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        120
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "maxbridge-pg",
+          "name": "MAX Bridge Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ Number($json.inserted) === 1 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n6",
+      "name": "New message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "n7",
+      "name": "Skipped (duplicate)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1100,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "return $input.all()\n  .filter((i) => Number(i.json.inserted) === 1)\n  .map((i) => {\n    const raw = Buffer.from(i.json.payload_b64 || '', 'base64').toString('utf8');\n    return { json: JSON.parse(raw) };\n  });"
+      },
+      "id": "n8",
+      "name": "Restore",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.kind }}",
+              "rightValue": "text",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n9",
+      "name": "Is text?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, text: ($json.tg_text), parse_mode: \"HTML\", disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "n10",
+      "name": "TG: text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        -60
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "HEAD",
+        "url": "={{ $('Restore').first().json.media_url }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "n11",
+      "name": "HEAD media",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ Number((($json.headers && ($json.headers['content-length'] || $json.headers['Content-Length'])) || 0)) > Number($('Restore').first().json.limit_bytes) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n12",
+      "name": "Too big?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, text: ($('Restore').first().json.tg_caption + '\\n⚠️ Вложение ' + (Math.round(Number(($json.headers && ($json.headers['content-length'] || $json.headers['Content-Length'])) || 0) / 1048576 * 10) / 10) + ' МБ превышает лимит ' + ($('Restore').first().json.limit_bytes / 1048576) + ' МБ. Файл не переслан.'), parse_mode: \"HTML\", disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "n13",
+      "name": "TG: size notice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        20
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $('Restore').first().json.kind }}",
+              "rightValue": "image",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n14",
+      "name": "Is photo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendPhoto' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, photo: $('Restore').first().json.media_url, caption: $('Restore').first().json.tg_caption, parse_mode: \"HTML\" }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "n15",
+      "name": "TG: photo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
+        160
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $('Restore').first().json.kind }}",
+              "rightValue": "voice",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n16",
+      "name": "Is voice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendVoice' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, voice: $('Restore').first().json.media_url, caption: $('Restore').first().json.tg_caption, parse_mode: \"HTML\" }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "n17",
+      "name": "TG: voice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        240
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendDocument' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, document: $('Restore').first().json.media_url, caption: $('Restore').first().json.tg_caption, parse_mode: \"HTML\" }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "n18",
+      "name": "TG: file",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        360
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const p = $('Restore').first().json;\nconst res = $input.first().json || {};\nconst ok = res.ok === true || (res.result && res.result.message_id !== undefined);\nconst errRaw = ok ? '' : JSON.stringify(res.error || res).slice(0, 500);\nreturn [{ json: {\n  ok,\n  msg_id: p.msg_id,\n  msg_id_sql: String(p.msg_id).replace(/'/g, \"''\"),\n  status_sql: ok ? 'sent' : 'failed',\n  error_text: errRaw,\n  error_sql: errRaw.replace(/'/g, \"''\"),\n  chat_name: p.chat_name,\n} }];"
+      },
+      "id": "n19",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE bridge.seen_messages\nSET status = '{{ $json.status_sql }}',\n    sent_at = CASE WHEN '{{ $json.status_sql }}' = 'sent' THEN now() ELSE sent_at END,\n    error = '{{ $json.error_sql }}',\n    payload_b64 = CASE WHEN '{{ $json.status_sql }}' = 'sent' THEN NULL ELSE payload_b64 END\nWHERE message_id = '{{ $json.msg_id_sql }}'\nRETURNING message_id, status;",
+        "options": {}
+      },
+      "id": "n20",
+      "name": "Finalize (db)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3080,
+        220
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "maxbridge-pg",
+          "name": "MAX Bridge Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "failed",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n21",
+      "name": "Delivery failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3300,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TELEGRAM_API_BASE || 'https://api.telegram.org') + '/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_OWNER_CHAT_ID, text: ('❗️ Не доставлено в Telegram\\nЧат: ' + $('Result').first().json.chat_name + '\\nID: ' + $('Result').first().json.msg_id + '\\nОшибка: ' + ($('Result').first().json.error_text || '—')), parse_mode: \"HTML\", disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "n22",
+      "name": "TG: failure alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3520,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Wappi Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "Status event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status event?": {
+      "main": [
+        [
+          {
+            "node": "TG: session alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Claim (dedupe)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim (dedupe)": {
+      "main": [
+        [
+          {
+            "node": "New message?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New message?": {
+      "main": [
+        [
+          {
+            "node": "Restore",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skipped (duplicate)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore": {
+      "main": [
+        [
+          {
+            "node": "Is text?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is text?": {
+      "main": [
+        [
+          {
+            "node": "TG: text",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HEAD media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HEAD media": {
+      "main": [
+        [
+          {
+            "node": "Too big?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Too big?": {
+      "main": [
+        [
+          {
+            "node": "TG: size notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is photo?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is photo?": {
+      "main": [
+        [
+          {
+            "node": "TG: photo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is voice?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is voice?": {
+      "main": [
+        [
+          {
+            "node": "TG: voice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "TG: file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TG: text": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TG: size notice": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TG: photo": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TG: voice": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TG: file": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result": {
+      "main": [
+        [
+          {
+            "node": "Finalize (db)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize (db)": {
+      "main": [
+        [
+          {
+            "node": "Delivery failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivery failed?": {
+      "main": [
+        [
+          {
+            "node": "TG: failure alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "max-errors"
+  },
+  "id": "max-to-telegram",
+  "versionId": "1"
+}

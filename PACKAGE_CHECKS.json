@@ -1,0 +1,24 @@
+{
+  "package": "MAX Bridge public",
+  "date": "2026-11-28",
+  "files_scanned_before_report": 27,
+  "private_value_comparison": "passed",
+  "credential_patterns": "passed",
+  "local_paths": "passed",
+  "git_history": "excluded",
+  "tests": [
+    {
+      "command": "node workflows/build.mjs",
+      "exit_code": 0
+    },
+    {
+      "command": "node workflows/validate.mjs",
+      "exit_code": 0
+    },
+    {
+      "command": "node tests/unit-normalize.test.mjs",
+      "exit_code": 0
+    }
+  ],
+  "docker_runtime_test": "not performed during packaging"
+}

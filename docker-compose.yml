@@ -1,0 +1,203 @@
+name: maxbridge
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+    container_name: max-bridge-postgres
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *hardening
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-n8n}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-n8n}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-n8n} -d ${POSTGRES_DB:-n8n}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - internal
+
+  n8n:
+    image: n8nio/n8n:${N8N_VERSION:-2.48.2}
+    container_name: max-bridge-n8n
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *hardening
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 512
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Наружу не торчит: снаружи только reverse proxy / tunnel.
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    extra_hosts:
+      # обход блокировки api.telegram.org на уровне провайдера
+      - "api.telegram.org:149.154.167.220"
+    environment:
+      - TZ=${TZ:-Europe/Moscow}
+      - GENERIC_TIMEZONE=${TZ:-Europe/Moscow}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-n8n}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-n8n}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      - DB_POSTGRESDB_SCHEMA=public
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_PORT=5678
+      - WEBHOOK_URL=${WEBHOOK_URL:?WEBHOOK_URL is required}
+      - N8N_EDITOR_BASE_URL=${WEBHOOK_URL}
+      - N8N_PROXY_HOPS=1
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:?N8N_ENCRYPTION_KEY is required}
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+      - N8N_VERSION_NOTIFICATIONS_ENABLED=false
+      - N8N_PUBLIC_API_DISABLED=true
+      - N8N_RUNNERS_ENABLED=false
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - N8N_LOG_LEVEL=${N8N_LOG_LEVEL:-info}
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=6
+      - EXECUTIONS_DATA_SAVE_ON_SUCCESS=none
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      # --- Мост MAX -> Telegram ---
+      - WAPPI_TOKEN=${WAPPI_TOKEN}
+      - WAPPI_PROFILE_ID=${WAPPI_PROFILE_ID}
+      - WAPPI_BASE_URL=${WAPPI_BASE_URL:-https://wappi.pro}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_OWNER_CHAT_ID=${TELEGRAM_OWNER_CHAT_ID}
+      - TELEGRAM_API_BASE=${TELEGRAM_API_BASE:-https://api.telegram.org}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:?WEBHOOK_SECRET is required}
+      - MAX_ATTACHMENT_MB=${MAX_ATTACHMENT_MB:-20}
+      - MAX_CHAT_WHITELIST=${MAX_CHAT_WHITELIST:-}
+      - MAX_CHAT_BLACKLIST=${MAX_CHAT_BLACKLIST:-}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows/json:/workflows:ro
+      - ./secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - internal
+      - edge
+
+  # HTTPS-вариант 1: свой домен + автоматический Let's Encrypt.
+  caddy:
+    image: caddy:2-alpine
+    container_name: max-bridge-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["https"]
+    <<: *hardening
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    depends_on:
+      n8n:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-example.com}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+
+  # HTTPS-вариант 2: домашний ПК за NAT, домен на Cloudflare.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: max-bridge-tunnel
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["tunnel"]
+    <<: *hardening
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 128
+    depends_on:
+      n8n:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - edge
+
+  # Постоянный публичный HTTPS-адрес для вебхука (CloudPub).
+  cloudpub:
+    image: cloudpub/cloudpub@sha256:1f579d3791131928792de2d8f5ce9e888c4a5abbb9818e098a915824bd442fb3
+    container_name: max-bridge-cloudpub
+    restart: unless-stopped
+    logging: *default-logging
+    <<: *hardening
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    depends_on:
+      n8n:
+        condition: service_healthy
+    environment:
+      - TOKEN=${CLOUDPUB_TOKEN:?CLOUDPUB_TOKEN is required}
+    command: publish http n8n:5678
+    volumes:
+      - ./cloudpub-config:/home/cloudpub/.config/cloudpub
+    networks:
+      - edge
+
+  # Только для приёмочных тестов: подменяет Bot API Telegram.
+  mock-telegram:
+    build: ./mock-telegram
+    container_name: max-bridge-mock-tg
+    restart: "no"
+    profiles: ["test"]
+    <<: *hardening
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:${MOCK_TG_PORT:-8081}:8080"
+    networks:
+      - edge
+
+volumes:
+  n8n_data:
+  pg_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true
