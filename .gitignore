@@ -1,0 +1,22 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+secrets/
+cloudpub-config/
+private-config/
+tools/
+node_modules/
+*.log
+*.dump
+*.sql.gz
+/backup-*.sql
+*.bak
+*.pem
+*.key
+*.p12
+*.pfx
+*.zip
+tests/.live-run.json
+.vs/
+.idea/
